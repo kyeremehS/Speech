@@ -42,7 +42,7 @@ Defaults are configurable via environment variables; only registered models are 
 | Component | Names | Default | Notes |
 |-----------|-------|---------|-------|
 | ASR | `nemo`, `faster-whisper` | `nemo` | NeMo RNNT 0.6B; Faster-Whisper distil-large-v3 |
-| LLM | `llama31-groq`, `qwen3` | `llama31-groq` | Groq API (needs `GROQ_API_KEY`); Qwen3-1.7B local |
+| LLM | `gpt-oss-groq`, `qwen3` | `gpt-oss-groq` | Groq API (needs `GROQ_API_KEY`); Qwen3-1.7B local |
 | TTS | `chatterbox`, `inworld-tts-1.5-max`, `inworld-tts-1.5-mini` | `chatterbox` | Chatterbox synthesizes per sentence; Inworld models stream audio within a sentence (lowest TTFA, needs `INWORLD_API_KEY`) |
 
 Deploying with an unregistered name fails at container startup (this is enforced by tests in `tests/unit/test_registry.py`).
@@ -65,7 +65,7 @@ modal secret create groq-secret GROQ_API_KEY=your_key
 ### 3. Deploy
 
 ```bash
-# Default models (nemo, llama31-groq, chatterbox)
+# Default models (nemo, gpt-oss-groq, chatterbox)
 modal deploy main.py
 
 # Custom models via environment variables
@@ -155,7 +155,7 @@ DoneEvent (metrics incl. event log)
 
 ```bash
 ASR_MODEL=nemo                 # nemo | faster-whisper
-LLM_MODEL=llama31-groq         # llama31-groq | qwen3
+LLM_MODEL=gpt-oss-groq         # gpt-oss-groq | qwen3
 TTS_MODEL=chatterbox           # chatterbox | inworld-tts-1.5-max | inworld-tts-1.5-mini
 AUDIO_SAMPLE_RATE=16000
 AUDIO_CHANNELS=1

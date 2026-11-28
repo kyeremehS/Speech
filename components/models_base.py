@@ -36,12 +36,12 @@ class ModelConfig:
 
     Defaults must reference names registered in MODEL_REGISTRY (see
     tests/unit/test_registry.py). Registered: ASR nemo|faster-whisper,
-    LLM llama31-groq|qwen3, TTS chatterbox|inworld-tts-1.5-max|inworld-tts-1.5-mini.
+    LLM gpt-oss-groq|qwen3, TTS chatterbox|inworld-tts-1.5-max|inworld-tts-1.5-mini.
     """
 
     def __init__(self):
         self.asr = os.getenv("ASR_MODEL", "nemo")
-        self.llm = os.getenv("LLM_MODEL", "llama31-groq")
+        self.llm = os.getenv("LLM_MODEL", "gpt-oss-groq")
         self.tts = os.getenv("TTS_MODEL", "chatterbox")
 
     def __str__(self):

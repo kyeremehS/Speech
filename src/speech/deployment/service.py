@@ -215,7 +215,7 @@ class SpeechToSpeechService:
 
         Optionally specify models to use:
             asr_model: "nemo", "faster-whisper"
-            llm_model: "llama31-groq", "qwen3"
+            llm_model: "gpt-oss-groq", "qwen3"
             tts_model: "chatterbox", "inworld-tts-1.5-max", "inworld-tts-1.5-mini"
         """
         asr_key = asr_model or self.config.asr

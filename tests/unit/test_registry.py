@@ -48,7 +48,7 @@ def test_deploy_time_defaults_are_registered(monkeypatch):
 def test_documented_models_all_exist():
     expected = {
         "asr": {"nemo", "faster-whisper"},
-        "llm": {"llama31-groq", "qwen3"},
+        "llm": {"gpt-oss-groq", "qwen3"},
         "tts": {"chatterbox", "inworld-tts-1.5-max", "inworld-tts-1.5-mini"},
     }
     for model_type, names in expected.items():

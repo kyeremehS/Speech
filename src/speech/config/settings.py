@@ -8,7 +8,7 @@ from dataclasses import dataclass
 @dataclass
 class Settings:
     asr_model: str = "nemo"
-    llm_model: str = "llama31-groq"
+    llm_model: str = "gpt-oss-groq"
     tts_model: str = "chatterbox"
     audio_sample_rate: int = 16000
     audio_channels: int = 1
@@ -18,7 +18,7 @@ class Settings:
     def from_env(cls) -> "Settings":
         return cls(
             asr_model=os.getenv("ASR_MODEL", "nemo"),
-            llm_model=os.getenv("LLM_MODEL", "llama31-groq"),
+            llm_model=os.getenv("LLM_MODEL", "gpt-oss-groq"),
             tts_model=os.getenv("TTS_MODEL", "chatterbox"),
             audio_sample_rate=int(os.getenv("AUDIO_SAMPLE_RATE", "16000")),
             audio_channels=int(os.getenv("AUDIO_CHANNELS", "1")),

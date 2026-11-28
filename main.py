@@ -2,7 +2,7 @@
 Speech-to-Speech Pipeline — thin deployment entrypoint.
 
 Deploy with:
-    modal deploy main.py            # default models (nemo, llama31-groq, chatterbox; requires GROQ_API_KEY secret)
+    modal deploy main.py            # default models (nemo, gpt-oss-groq, chatterbox; requires GROQ_API_KEY secret)
     $env:ASR_MODEL="faster-whisper"; $env:LLM_MODEL="qwen3"; $env:TTS_MODEL="chatterbox"; modal deploy main.py
 
 All application logic lives in src/speech/:

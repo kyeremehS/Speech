@@ -62,5 +62,5 @@ image = add_local_dir(image, "src", "/root/src")
 # Capture environment variables at deploy time to pass to container.
 # Defaults must be registered model names (see tests/unit/test_registry.py).
 _ASR_MODEL = os.getenv("ASR_MODEL", "nemo")
-_LLM_MODEL = os.getenv("LLM_MODEL", "llama31-groq")
+_LLM_MODEL = os.getenv("LLM_MODEL", "gpt-oss-groq")
 _TTS_MODEL = os.getenv("TTS_MODEL", "chatterbox")

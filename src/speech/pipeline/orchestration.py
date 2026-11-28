@@ -421,11 +421,11 @@ def resolve_llm_model(requested: Optional[str], settings, env: Optional[Dict[str
         if openai_key:
             return "gpt4omini"
         if groq_key:
-            return "llama31-groq"
+            return "gpt-oss-groq"
         return settings.llm_model
-    if requested == "llama31-groq":
+    if requested == "gpt-oss-groq":
         if groq_key:
-            return "llama31-groq"
+            return "gpt-oss-groq"
         if openai_key:
             return "gpt4omini"
         return settings.llm_model

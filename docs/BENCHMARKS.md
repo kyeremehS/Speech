@@ -52,6 +52,19 @@ Findings:
 - Next: re-run with real-speech fixtures (`--audio <file>`) so the response
   has multiple sentences and TTFA < total demonstrates chunked streaming.
 
+## Addendum: LLM swap (2026-11-28, post-live-run)
+
+- Groq retired `llama-3.1-8b-instant` (404 on first real API call); the
+  registry key is now `gpt-oss-groq` → `openai/gpt-oss-20b`, and all
+  defaults/docs/tests were updated with it.
+- Live round-trip verification with synthesized speech (SAPI 16 kHz WAV):
+  transcription correct, LLM responded in 0.36 s, server first-audio 2.49 s
+  (batch, full-response TTS). `GROQ LLM LIVE: True`.
+- Ops note: after changing a Modal secret or redeploying code, existing warm
+  containers (scaledown_window=300) keep serving the old version — force
+  `modal app stop <app> --yes` before verifying, or stale behavior looks
+  like a bug.
+
 ## Template for future entries
 
 ```text

@@ -1,13 +1,16 @@
 from typing import Optional, Tuple
 from components.models_base import LLMModel, register_model, VOICE_ASSISTANT_SYSTEM_PROMPT
 
-@register_model("llm", "llama31-groq")
-class Llama31GroqLLM(LLMModel):
-    """Meta Llama-3.1-8B-Instruct via Groq API - Ultra-fast with TRUE STREAMING"""
+@register_model("llm", "gpt-oss-groq")
+class GptOssGroqLLM(LLMModel):
+    """OpenAI GPT-OSS-20B via Groq API - fast chat model with TRUE STREAMING.
+
+    (Replaced meta-llama/llama-3.1-8b-instant, which Groq retired in 2026.)
+    """
 
     def load(self):
         import os
-        print("🤖 Initializing Groq API (Llama-3.1-8B-Instruct)...")
+        print("🤖 Initializing Groq API (GPT-OSS-20B)...")
         api_key = (
             os.environ.get("GROQ_API_KEY") or
             os.environ.get("GROQ_KEY") or
@@ -22,12 +25,11 @@ class Llama31GroqLLM(LLMModel):
 
         from groq import Groq
         self.client = Groq(api_key=api_key)
-        print("✅ Groq API ready (Llama-3.1-8B-Instruct)")
+        print("✅ Groq API ready (GPT-OSS-20B)")
 
     def generate_stream(self, user_input: str, system_prompt: Optional[str] = None):
         """
         TRUE STREAMING: Yields tokens via Groq streaming API.
-        Groq is extremely fast - first token in ~50-100ms.
         """
         if not user_input.strip():
             yield "I didn't catch that."
@@ -37,7 +39,7 @@ class Llama31GroqLLM(LLMModel):
 
         try:
             stream = self.client.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model="openai/gpt-oss-20b",
                 max_tokens=150,
                 temperature=0.6,
                 stream=True,
@@ -47,7 +49,7 @@ class Llama31GroqLLM(LLMModel):
                     {"role": "user", "content": user_input}
                 ]
             )
-            
+
             total_chars = 0
             for chunk in stream:
                 if chunk.choices[0].delta.content:
@@ -55,7 +57,7 @@ class Llama31GroqLLM(LLMModel):
                     total_chars += len(token)
                     if total_chars <= 300:
                         yield token
-                        
+
         except Exception as e:
             print(f"❌ Groq API error: {e}")
             yield "I'm having trouble connecting. Please try again."
@@ -64,16 +66,16 @@ class Llama31GroqLLM(LLMModel):
         """Batch mode - use generate_stream() for low latency."""
         import time
         t0 = time.time()
-        
+
         tokens = []
         for token in self.generate_stream(user_input, system_prompt):
             tokens.append(token)
-        
+
         return "".join(tokens).strip(), time.time() - t0
 
     @property
     def model_name(self) -> str:
-        return "Llama-3.1-8B-Instruct (Groq)"
+        return "GPT-OSS-20B (Groq)"
 
 @register_model("llm", "qwen3")
 class Qwen3LLM(LLMModel):
