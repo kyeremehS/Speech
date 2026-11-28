@@ -38,3 +38,29 @@ def test_llm_token_overlap_simulation():
         emitted.append(rest)
     assert emitted[0] == "Sure!"
     assert any("help" in s for s in emitted)
+
+
+def test_clause_break_emits_chunk():
+    c = StreamingSentenceChunker(min_chars=10, max_chars=100)
+    out = c.add_token("in particular, we go")
+    assert out is not None
+    assert out.startswith("in particular")
+
+
+def test_force_break_at_max_chars():
+    c = StreamingSentenceChunker(min_chars=10, max_chars=30)
+    emitted = []
+    for ch in "a" * 60:
+        out = c.add_token(ch)
+        if out:
+            emitted.append(out)
+    assert emitted, "force break should emit before the input ends"
+    assert all(len(s) <= 30 for s in emitted)
+    assert "".join(emitted) == "a" * 60
+    assert c.flush() is None
+
+
+def test_first_chunk_does_not_retrigger():
+    c = StreamingSentenceChunker(min_chars=10, max_chars=100)
+    assert c.add_token("Hi!") == "Hi!"      # aggressive first chunk
+    assert c.add_token("Hmm") is None        # normal thresholds apply afterwards

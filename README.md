@@ -1,46 +1,51 @@
 # Speech-to-Speech Pipeline
 
-Production-ready speech-to-speech system on Modal with **TRUE STREAMING** for sub-2s first-audio latency. Takes audio, transcribes it, generates a response, and synthesizes speech—all in-memory, GPU-accelerated.
+Speech-to-speech system on Modal: takes audio, transcribes it, generates a response, and synthesizes speech — all in-memory on a single GPU container.
 
-**Audio** → **ASR** → **Text** → **LLM (streaming)** → **Sentence Chunker** → **TTS (streaming when available)** → **Audio**
+**Audio** → **ASR** (batch) → **LLM** (token streaming) → **Sentence Chunker** (incremental) → **TTS** (per sentence) → **Audio**
+
+Streaming responses start after the first speakable sentence; later sentences are synthesized on a worker thread while the LLM is still generating.
 
 ## Key Features
 
-✅ **TRUE STREAMING**: LLM tokens stream to TTS - audio plays while LLM is still generating  
-✅ **Sub-2s First Audio**: First audio chunk in <2 seconds from ASR completion  
-✅ **60%+ Latency Reduction**: vs batch mode through LLM+TTS parallelism  
-✅ **Sentence-Level Chunking**: Natural speech boundaries for high quality TTS  
-✅ **Modular architecture**: Base classes + concrete implementations for easy model swapping  
-✅ **Config-based model selection**: Choose models via environment variables  
-✅ **Audio compression**: MP3 compression for optimized network transfer  
-✅ **GPU-accelerated**: A10G GPUs for all components  
-✅ **In-memory processing**: No temporary files  
-✅ **Production-ready**: Error handling, logging, monitoring, metrics tracking  
-✅ **Real-time VAD client**: Voice Activity Detection with silence detection  
-✅ **Easy to extend**: Add new ASR/LLM/TTS implementations in 3 steps  
-✅ **Modal deployment**: Serverless, auto-scaling  
+- ✅ **Streamed responses**: LLM tokens flow through a sentence chunker to a TTS worker thread; first audio plays while the LLM is still generating
+- ✅ **Sentence-level chunking**: natural speech boundaries, ultra-aggressive first chunk for fast time-to-first-audio
+- ✅ **Modular architecture**: base classes + registry for easy model swapping
+- ✅ **Config-based model selection**: choose models via environment variables
+- ✅ **Raw PCM fast path** over Modal RPC; WAV frames for browsers; optional MP3 compression
+- ✅ **Real-time VAD client**: microphone capture with silence detection
+- ✅ **Typed error events**: pipeline failures surface as `{"type": "error"}` events instead of hung streams
+- ✅ **Centralized timing**: all latency instrumentation via `src/speech/observability/`, event log persisted in every `done` event
 
-## Streaming Architecture
+## Latency: Targets vs. Measurements
 
+Latency targets on a **warm container** (see `docs/LATENCY.md`):
+
+| Metric | Target |
+|--------|--------|
+| First LLM token | < 500 ms |
+| First audible audio (TTFA) | < 2 s (stretch: < 800 ms on the streaming path) |
+| Overlap | audio produced while LLM is still generating |
+
+**No measured results are published in this README.** Run the benchmark and record before/after numbers in `docs/BENCHMARKS.md`:
+
+```bash
+python helper/benchmark.py --quick --mode both   # batch + streaming, TTFA + comparison
 ```
-┌─────────┐     ┌─────────┐     ┌──────────────────┐     ┌─────────┐
-│   ASR   │ ──▶ │   LLM   │ ──▶ │ Sentence Chunker │ ──▶ │   TTS   │
-│ (batch) │     │(stream) │     │   (incremental)  │     │ (async) │
-└─────────┘     └─────────┘     └──────────────────┘     └─────────┘
-                     │                   │                     │
-                     │    tokens flow    │   sentences ready   │   audio plays
-                     └───────────────────┴─────────────────────┴───▶ CLIENT
-```
 
-**Critical Invariants:**
-- First LLM token latency < 500ms
-- First audible audio < 2 seconds
-- Audio begins while LLM is still generating
-- LLM token generation and TTS synthesis overlap in time
+The benchmark reports batch total time, streaming client-side TTFA (p50/p95), and the streaming-vs-batch improvement on the same deployment and fixture.
 
 ## Models
 
-Default models are configurable via environment variables, and you can swap in any registered implementation.
+Defaults are configurable via environment variables; only registered models are supported:
+
+| Component | Names | Default | Notes |
+|-----------|-------|---------|-------|
+| ASR | `nemo`, `faster-whisper` | `nemo` | NeMo RNNT 0.6B; Faster-Whisper distil-large-v3 |
+| LLM | `llama31-groq`, `qwen3` | `llama31-groq` | Groq API (needs `GROQ_API_KEY`); Qwen3-1.7B local |
+| TTS | `chatterbox`, `inworld-tts-1.5-max`, `inworld-tts-1.5-mini` | `chatterbox` | Chatterbox synthesizes per sentence; Inworld models stream audio within a sentence (lowest TTFA, needs `INWORLD_API_KEY`) |
+
+Deploying with an unregistered name fails at container startup (this is enforced by tests in `tests/unit/test_registry.py`).
 
 ## Quick Start
 
@@ -51,349 +56,180 @@ pip install -r requirements.txt
 modal token new  # Authenticate with Modal
 ```
 
-### 2. Deploy to Modal (Default Models)
+### 2. Add the Groq secret (default LLM uses Groq)
 
 ```bash
-# Deploy with default models (NeMo ASR, Phi3 LLM, ParlerTTS)
+modal secret create groq-secret GROQ_API_KEY=your_key
+```
+
+### 3. Deploy
+
+```bash
+# Default models (nemo, llama31-groq, chatterbox)
 modal deploy main.py
+
+# Custom models via environment variables
+$env:ASR_MODEL="faster-whisper"; $env:LLM_MODEL="qwen3"; $env:TTS_MODEL="chatterbox"; modal deploy main.py
 ```
 
-### 3. Deploy with Custom Models
+### 4. Use the Real-Time Client
 
 ```bash
-# Deploy with custom models via environment variables
-$env:ASR_MODEL="nemo"; $env:LLM_MODEL="phi3"; $env:TTS_MODEL="parler"; modal deploy main.py
-```
-
-Supported models:
-- **ASR**: `nemo`, `whisper`, `faster-whisper`
-- **LLM**: `phi3`, `llama`, `gpt4omini`, `llama31-groq`, `qwen3`
-- **TTS**: `chatterbox`, `parler`, `vibevoice`, `orpheus`, `inworld-tts-1.5-max`, `inworld-tts-1.5-mini`
-
-### 4. Use Real-Time Client
-
-```bash
-# STREAMING MODE (recommended) - sub-2s first audio latency
-python client.py --streaming
-
-# BATCH MODE - wait for full response
-python client.py
+python helper/client.py                 # streaming (default)
+python helper/client.py --batch         # batch mode (legacy)
+python helper/client.py --http-stream-url <url>   # HTTP binary transport
 ```
 
 Features:
-- Live microphone input with VAD (Voice Activity Detection)
-- Automatic silence detection (stops after 1 second of silence)
-- **Streaming mode**: Audio plays while LLM is still generating
-- Compression for optimized network transfer
-- Session metrics tracking (latency, throughput)
+- Live microphone input with VAD; stops after 350 ms of silence
+- Streaming mode: audio plays while the LLM is still generating
+- Modal RPC raw-PCM fast path by default (MP3/WAV fallback paths included)
 
-### 5. Call Deployed Service Programmatically
+### 5. Call the Deployed Service Programmatically
 
 ```python
 from modal import Function
-from audio_compression import compress_wav_to_mp3, decompress_mp3_to_wav
 
-# For STREAMING (lowest latency)
-stream_func = Function.lookup("speech-to-speech", "process_speech_streaming")
+stream_func = Function.lookup("speech-to-speech", "process_speech_streaming_raw")
 
 with open("input.wav", "rb") as f:
     audio_bytes = f.read()
 
-compressed = compress_wav_to_mp3(audio_bytes, bitrate=64)
-
-# Stream audio chunks as they arrive
-for chunk in stream_func.remote_gen(compressed):
-    if chunk["type"] == "audio":
-        # Play immediately - audio arrives while LLM is still generating!
-        play_audio(decompress_mp3_to_wav(chunk["audio"]))
+# Stream events as they arrive
+for chunk in stream_func.remote_gen(audio_bytes):
+    if chunk["type"] == "transcription":
+        print(f"You said: {chunk['transcription']}")
+    elif chunk["type"] == "audio":
+        play_pcm(chunk["audio"], sample_rate=chunk["sample_rate"])  # raw 16-bit mono PCM
     elif chunk["type"] == "done":
         print(f"First audio at: {chunk['metrics']['first_audio_time']:.2f}s")
 ```
 
 ## Architecture
 
-### Modular Design
+One Modal container (`SpeechToSpeechService`, A10G) hosts ASR, LLM and TTS. Streaming adds a TTS worker thread fed by a bounded sentence queue, so LLM token generation and TTS synthesis overlap in wall-clock time:
 
 ```
-┌─────────────────────────────────────────────────────┐
-│      Modal App: speech-to-speech (main.py)          │
-└─────────────────────────────────────────────────────┘
-
-          ┌────────────────────────────────────────┐
-          │   ModelConfig (Environment Variables)  │
-          │  ASR_MODEL | LLM_MODEL | TTS_MODEL     │
-          └────────────────────────────────────────┘
-                           │
-                           ▼
-          ┌────────────────────────────────────────┐
-          │         MODEL_REGISTRY                  │
-          │  Maps model names to implementations    │
-          └────────────────────────────────────────┘
-                           │
-        ┌──────────────────┼──────────────────┐
-        ▼                  ▼                  ▼
-   ┌──────────┐      ┌──────────┐      ┌──────────┐
-   │    ASR   │      │   LLM    │      │   TTS    │
-   │          │      │          │      │          │
-   │ Concrete │      │ Concrete │      │ Concrete │
-   │ Models:  │      │ Models:  │      │ Models:  │
-   │ NeMo     │      │ Phi3     │      │ Chatterbox│
-   │ Whisper  │      │ Llama    │      │ Parler    │
-   │ Faster-  │      │ GPT4oMini│      │ Inworld   │
-   │ Whisper  │      │ Qwen3    │      │ Orpheus   │
-   └──────────┘      └──────────┘      └──────────┘
-   GPU A10G          GPU A10G          GPU A10G
-   @modal.method()   @modal.method()   @modal.method()
+main generator thread                          TTS worker thread
+─────────────────────                          ──────────────────
+ASR (batch) → TranscriptionEvent               wait on sentence queue
+pull LLM tokens ──▶ Sentence Chunker ──queue─▶ synthesize sentence
+yield audio events ◀──event queue────────────  push audio events
+DoneEvent (metrics incl. event log)
 ```
 
-### Base Classes & Extensibility
-
-Each component (ASR, LLM, TTS) is built on abstract base classes:
-- **ASRModel**: Implements `load()` and `transcribe()`
-- **LLMModel**: Implements `load()` and `generate()`
-- **TTSModel**: Implements `load()` and `synthesize()`
-
-**Add a new model in 3 steps:**
-1. Create a class that inherits from the base (e.g., `ASRModel`)
-2. Implement required methods
-3. Register it: `@register_model("asr", "my_model")`
-
-### Data Flow
-
-Input can be WAV or MP3. Streaming responses yield audio chunks as soon as they are synthesized, and large chunks may be MP3-compressed to reduce transfer size.
+- The sentence queue is bounded (size 4): if TTS is slower than token production, the pump applies backpressure instead of buffering without limit.
+- Every stage failure is converted to an `ErrorEvent` (streaming) or a typed exception (`ASRError`/`LLMError`/`TTSError`, batch).
 
 ```
-Client (WAV)
-     │
-     ├─► [Compress WAV→MP3] ─────────────┐
-     │                                    │
-     └────────────────────────────────────┤
-                                          ▼
-                            Modal Remote Function
-                                          │
-                     ┌────────────────────┴────────────────────┐
-                     │                                         │
-                     ▼                                         ▼
-          [Decompress MP3→WAV]                    [Load Models on First Call]
-                     │                                         │
-                     ├─► ASR (NeMo) ─────────────────┐        │
-                     │   Transcribe audio            │        │
-                     │                               ▼        │
-                     │                          → LLM (Phi3)  │
-                     │                          Generate      │
-                     │                          response  ────┤
-                     │                               │         │
-                     │                               ▼        │
-                     │                          → TTS         │
-                     │                          (Chatterbox)  │
-                     │                          Synthesize    │
-                     │                               │         │
-                     └───────────────────────────────┤         │
-                                                     ▼         │
-                                          [Compress WAV→MP3] ◄─┘
-                                                     │
-                                                     ▼
-                                            Return MP3 bytes
-                                                     │
-Client (MP3)                                        │
-     │                                              │
-     └─ [Decompress MP3→WAV] ◄─────────────────────┘
-     │
-     ▼
-  Play Audio
+┌──────────────────────────────────────────────────────────┐
+│           Modal App: speech-to-speech (main.py)          │
+│         one container (A10G) hosts all three models      │
+├──────────────────────────────────────────────────────────┤
+│  api/modal_endpoints.py   RPC wrappers + FastAPI binary  │
+│  deployment/service.py    model wiring + delegation      │
+│  pipeline/orchestration.py  ASR → LLM → TTS (streaming)  │
+│  streaming/chunking.py    sentence boundaries            │
+│  observability/           EventLog + metrics             │
+└──────────────────────────────────────────────────────────┘
 ```
+
+### HTTP frame protocol
+
+`process_web_stream_binary` emits `[4-byte big-endian length][1-byte type][payload]` frames — type `0x01` WAV audio, `0x02` JSON metadata — terminated by a 4-zero-byte sentinel. The client (`helper/client.py`) and browser page both auto-detect typed vs. legacy untyped frames.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `main.py` | **Main entry point** - Modal app with model registry and pipeline |
-| `helper/client.py` | Real-time client with VAD, compression, metrics tracking |
-| `helper/utility.py` | WAV↔MP3 compression and audio normalization |
-| `helper/audio_compression.py` | Optional compression utilities (MP3/PCM helpers) |
-| `requirements.txt` | Python dependencies |
-| `helper/test_compression.py` | Unit tests for audio compression |
+| `main.py` | Modal entrypoint (thin shim) |
+| `src/speech/` | Core package: pipeline, streaming, audio, models, observability, API, deployment |
+| `components/` | Concrete ASR/LLM/TTS implementations + registry (re-exports base classes from `src/speech`) |
+| `helper/client.py` | Real-time VAD mic client (streaming/batch, Modal RPC or HTTP) |
+| `helper/benchmark.py` | Batch + streaming benchmarks (TTFA, p50/p95, batch comparison) |
+| `helper/audio_compression.py` | Optional MP3/PCM compression utilities |
+| `tests/` | Unit + integration tests (no GPU/API required) |
+| `docs/` | Architecture constraints, latency model, benchmark log, revamp blueprint |
 
 ## Environment Variables
 
-Control model selection without code changes:
-
 ```bash
-# ASR Models: nemo (default), whisper, faster-whisper
-ASR_MODEL=nemo
-
-# LLM Models: phi3 (default), llama, gpt4omini, llama31-groq, qwen3
-LLM_MODEL=phi3
-
-# TTS Models: parler (default), chatterbox, vibevoice, orpheus, inworld-tts-1.5-max, inworld-tts-1.5-mini
-TTS_MODEL=parler
+ASR_MODEL=nemo                 # nemo | faster-whisper
+LLM_MODEL=llama31-groq         # llama31-groq | qwen3
+TTS_MODEL=chatterbox           # chatterbox | inworld-tts-1.5-max | inworld-tts-1.5-mini
+AUDIO_SAMPLE_RATE=16000
+AUDIO_CHANNELS=1
+AUDIO_SAMPLE_WIDTH=2
 ```
 
-Example:
-```bash
-$env:ASR_MODEL="whisper"; $env:LLM_MODEL="llama"; modal deploy main.py
-```
-
-## Metrics & Performance
-
-The client tracks comprehensive metrics:
-
-```
-SESSION SUMMARY
-═════════════════════════════════════════════════════════════════════
-Total calls: N
-Session duration: Xs
-─────────────────────────────────────────────────────────────────────
-Metric                | Average      | Min          | Max
-─────────────────────────────────────────────────────────────────────
-ASR Time              | XXX.XXXms    | XXX.XXXms    | XXX.XXXms
-LLM Time              | XXX.XXXms    | XXX.XXXms    | XXX.XXXms
-TTS Time              | XXX.XXXms    | XXX.XXXms    | XXX.XXXms
-Pipeline Total        | XXX.XXXms    | XXX.XXXms    | XXX.XXXms
-Network Overhead      | XXX.XXXms    | XXX.XXXms    | XXX.XXXms
-End-to-End            | XXX.XXXms    | XXX.XXXms    | XXX.XXXms
-═════════════════════════════════════════════════════════════════════
-```
-
-## Audio Compression
-
-Network-optimized audio transfer:
-
-```python
-from audio_compression import compress_wav_to_mp3, decompress_mp3_to_wav
-
-# Compress before sending
-compressed = compress_wav_to_mp3(wav_bytes, bitrate=64)
-
-# Decompress after receiving
-audio = decompress_mp3_to_wav(compressed)
-
-# Check compression ratio
-ratio = get_compression_ratio(original_bytes, compressed_bytes)
-print(f"Compression ratio: {ratio:.1%}")
-```
-
-Default bitrate: 64 kbps (suitable for speech)
+API keys are mounted as Modal secrets (`groq-secret`, `api-keys`, `hf-secret`); `INWORLD_API_KEY` is required for Inworld TTS.
 
 ## Extending with New Models
 
-### Example: Add Whisper ASR
+1. **Inherit from the base class and register it** (in `components/`):
 
 ```python
-@register_model("asr", "whisper")
-class WhisperASR(ASRModel):
-    """OpenAI Whisper - Multilingual ASR"""
-    
-    def load(self):
-        import whisper
-        print("🎤 Loading Whisper...")
-        self.model = whisper.load_model("base.en").cuda()
-    
-    def transcribe(self, audio_bytes: bytes) -> Tuple[str, float]:
-        import tempfile
-        import time
-        
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            f.write(audio_bytes)
-            temp_path = f.name
-        
-        start = time.time()
-        result = self.model.transcribe(temp_path)
-        elapsed = time.time() - start
-        
-        os.unlink(temp_path)
-        return result["text"].strip(), elapsed
-    
+from components.models_base import ASRModel, register_model
+
+@register_model("asr", "my_model")
+class MyASR(ASRModel):
+    def load(self): ...
+    def transcribe(self, audio_bytes: bytes) -> Tuple[str, float]: ...
     @property
-    def model_name(self) -> str:
-        return "Whisper (Base)"
+    def model_name(self) -> str: return "My ASR"
 ```
 
-Then deploy with:
-```bash
-$env:ASR_MODEL="whisper"; modal deploy modular_main.py
-```
+2. **Deploy with the environment variable**: `$env:ASR_MODEL="my_model"; modal deploy main.py`
 
-### Steps to Add Your Own Model
-
-1. **Inherit from base class**:
-   ```python
-   @register_model("asr", "my_model")
-   class MyASR(ASRModel):
-   ```
-
-2. **Implement required methods**:
-   - `load()`: Initialize model
-   - `transcribe()` / `generate()` / `synthesize()`: Process data (returns tuple with result and time)
-   - `model_name` property: Display name
-
-3. **Deploy with environment variable**:
-   ```bash
-   $env:ASR_MODEL="my_model"; modal deploy modular_main.py
-   ```
+LLM models may implement `generate_stream()` (token iterator; required for streaming TTFA). TTS models may implement `synthesize_stream()` yielding `(wav_chunk, sample_rate, is_last)` and set `supports_streaming = True` (see `_InworldTTSBase`).
 
 ## Development
 
 ### Run Tests
 
 ```bash
-# Unit tests for audio compression
-pytest helper/test_compression.py -v
-
-# Local testing with your audio
-python helper/client.py --streaming
-
-# Test deployed service
-python client.py
+pytest tests -v          # unit + integration; no GPU, no network, no Modal account needed
 ```
+
+`tests/unit/test_registry.py` fails if a documented or default model is missing from the registry.
+
+### Benchmark
+
+```bash
+python helper/benchmark.py --audio input.wav --mode both --iterations 10
+python helper/benchmark.py --quick --mode streaming
+```
+
+Results are saved to JSON; record before/after entries in `docs/BENCHMARKS.md` per `docs/LATENCY.md`.
 
 ### Check Logs
 
 ```bash
-# Local execution
-modal logs main.py
-
-# Deployed service
-modal app logs speech-to-speech
-```
-
-### Monitor Resources
-
-```bash
-# List running containers
-modal container list
-
-# View app status
 modal app logs speech-to-speech --tail 100
 ```
 
 ## Performance
 
-| Stage | Time |
-|-------|------|
-| ASR | 1-3s |
-| LLM | 0.5-1.5s |
-| TTS | 1-2s |
-| **Total (warm)** | **3-7s** |
-| **Cold start** | **40-60s** |
+| Scenario | Expected time |
+|----------|---------------|
+| Cold start (model loading) | 40–60 s |
+| Warm batch request | ~3–7 s (ASR 1–3 s, LLM 0.5–1.5 s, TTS 1–2 s) |
+| Warm streaming TTFA | target < 2 s — measure, don't assume |
 
-With `keep_warm=1`, one container stays active.
+With `scaledown_window=300` one container stays active between calls. These are expectations, not measurements: run `helper/benchmark.py` on your hardware and record results in `docs/BENCHMARKS.md`.
 
 ## Troubleshooting
 
-### Models not loading?
+### Model not found on deploy?
 
-Check your Modal GPU availability:
-```bash
-modal netsplit
-```
+The model name must be registered (see the Models table). Registry contents are verified by tests; deploy-time defaults by `tests/unit/test_registry.py`.
 
 ### High latency on first call?
 
-First call includes model loading. Subsequent calls are faster due to `@modal.enter()` initialization.
+First call includes model loading; subsequent calls reuse warm containers. Ping the `health` endpoint to keep a container warm.
 
 ### Audio quality issues?
 
-- Increase TTS bitrate (default: 64 kbps)
-- Try different ASR models (e.g., Whisper for robustness)
-- Check microphone input level in client
+- Try a different TTS model (`inworld-tts-1.5-max` for expressiveness)
+- Try `faster-whisper` ASR for noisy input
+- Check microphone input level in the client

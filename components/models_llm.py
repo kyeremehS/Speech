@@ -126,10 +126,13 @@ class Qwen3LLM(LLMModel):
 
         inputs = self.tokenizer(text, return_tensors="pt").to("cuda")
 
+        # timeout: raises queue.Empty instead of blocking forever if the
+        # generation thread dies (e.g. CUDA OOM) between tokens.
         streamer = self._TextIteratorStreamer(
-            self.tokenizer, 
-            skip_prompt=True, 
-            skip_special_tokens=True
+            self.tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+            timeout=30.0,
         )
 
         generation_kwargs = dict(
@@ -142,17 +145,23 @@ class Qwen3LLM(LLMModel):
             streamer=streamer,
         )
 
-        thread = threading.Thread(target=self.model.generate, kwargs=generation_kwargs)
+        thread = threading.Thread(target=self.model.generate, kwargs=generation_kwargs, daemon=True)
         thread.start()
 
         total_chars = 0
-        for token in streamer:
-            if token:
-                total_chars += len(token)
-                if total_chars <= 300:
-                    yield token
-
-        thread.join()
+        try:
+            for token in streamer:
+                if token:
+                    total_chars += len(token)
+                    if total_chars <= 300:
+                        yield token
+        except Exception as stream_error:
+            if thread.is_alive():
+                print(f"❌ Qwen3 stream stalled (>30s without tokens): {stream_error}")
+            else:
+                print(f"❌ Qwen3 generation thread died: {stream_error}")
+        finally:
+            thread.join(timeout=5.0)
 
     def generate(self, user_input: str, system_prompt: Optional[str] = None) -> Tuple[str, float]:
         """Batch mode - use generate_stream() for low latency."""

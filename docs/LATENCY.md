@@ -44,7 +44,7 @@ pytest tests/unit -v
 pytest tests/integration -v
 
 # Live benchmark against Modal (baseline for optimizations)
-python scripts/benchmark.py --quick
+python helper/benchmark.py --quick --mode both
 ```
 
 Every optimization PR must include before/after numbers on the same

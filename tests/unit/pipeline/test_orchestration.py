@@ -86,6 +86,8 @@ def test_run_streaming_overlaps_llm_and_tts():
     assert done.metrics["chunks"] >= 1
     # Session is channel-independent but records turns.
     assert done.response.startswith("Sure!")
+    # Persisted event log rides along in the done metrics.
+    assert "asr_started" in done.metrics["event_log"]
 
 
 def test_run_streaming_empty_audio_yields_error():
@@ -93,3 +95,116 @@ def test_run_streaming_empty_audio_yields_error():
         run_streaming(FakeASR(), FakeLLM(), FakeTTS(), AudioInput(data=b""))
     )
     assert events[0].type == "error"
+
+
+class EmptyASR(FakeASR):
+    def transcribe(self, audio_bytes: bytes):
+        return ("", 0.0)
+
+
+def test_run_streaming_empty_transcription_still_speaks():
+    """Empty transcription must not dead-end the turn: the LLM's spoken
+    fallback plays (matching batch behavior)."""
+    events = list(
+        run_streaming(
+            EmptyASR(), FakeLLM(), FakeTTS(), _wav_input(),
+            compress_output=False, raw_pcm_output=False,
+        )
+    )
+    kinds = [e.type for e in events]
+    assert kinds[0] == "transcription"
+    assert "audio" in kinds
+    assert kinds[-1] == "done"
+    assert "Sure" in events[-1].response
+
+
+class ExplodingLLM(FakeLLM):
+    def generate(self, user_input: str, system_prompt=None):
+        raise RuntimeError("llm down")
+
+    def generate_stream(self, user_input: str, system_prompt=None):
+        yield "Sure! "
+        raise RuntimeError("llm down mid-stream")
+
+
+def test_run_streaming_llm_failure_yields_error_and_terminates():
+    events = list(
+        run_streaming(
+            FakeASR(), ExplodingLLM(), FakeTTS(), _wav_input(),
+            compress_output=False, raw_pcm_output=False,
+        )
+    )
+    kinds = [e.type for e in events]
+    assert kinds[0] == "transcription"
+    assert kinds[-1] == "error"
+    assert "LLM failed" in events[-1].error
+
+
+class ExplodingTTS(FakeTTS):
+    def synthesize(self, text: str):
+        raise RuntimeError("tts down")
+
+
+def test_run_streaming_tts_failure_yields_error_and_terminates():
+    events = list(
+        run_streaming(
+            FakeASR(), FakeLLM(), ExplodingTTS(), _wav_input(),
+            compress_output=False, raw_pcm_output=False,
+        )
+    )
+    kinds = [e.type for e in events]
+    assert kinds[0] == "transcription"
+    assert kinds[-1] == "error"
+    error_events = [e for e in events if e.type == "error"]
+    assert any("TTS failed" in e.error for e in error_events)
+
+
+def test_run_streaming_tts_runs_while_llm_still_generating():
+    """Deterministic overlap check: TTS for sentence 1 happens before the
+    LLM stream is exhausted (gated via threading.Event)."""
+    import threading
+
+    gate = threading.Event()
+
+    class GatedLLM:
+        model_name = "GatedLLM"
+        still_generating = True
+
+        def load(self):
+            pass
+
+        def generate(self, user_input: str, system_prompt=None):
+            return ("Sure! I can help.", 0.1)
+
+        def generate_stream(self, user_input: str, system_prompt=None):
+            yield "Sure! "                 # completes sentence 1 -> TTS starts
+            gate.wait(timeout=5.0)         # blocks the token pump until TTS ran
+            for tok in ("I ", "can ", "help. "):
+                yield tok
+            self.still_generating = False
+
+    class RecordingTTS(FakeTTS):
+        def __init__(self, llm):
+            self.llm = llm
+            self.overlap_seen = None
+            self.gate = gate
+
+        def synthesize(self, text: str):
+            if self.overlap_seen is None:
+                self.overlap_seen = self.llm.still_generating
+            self.gate.set()
+            return FakeTTS.synthesize(self, text)
+
+    llm = GatedLLM()
+    tts = RecordingTTS(llm)
+    events = list(
+        run_streaming(
+            FakeASR(), llm, tts, _wav_input(),
+            compress_output=False, raw_pcm_output=False,
+        )
+    )
+    kinds = [e.type for e in events]
+    assert tts.overlap_seen is True, "TTS did not overlap with LLM generation"
+    assert kinds[0] == "transcription"
+    assert kinds[-1] == "done"
+    assert kinds.count("audio") >= 2

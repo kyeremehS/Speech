@@ -1,6 +1,7 @@
 import time
 import queue
 import sys
+import json
 import numpy as np
 import sounddevice as sd
 import webrtcvad
@@ -313,21 +314,42 @@ def has_speech(wav_bytes: bytes, min_rms: float = 200.0, min_secs: float = 0.4) 
     rms = np.sqrt(np.mean(data.astype(np.float32) ** 2))
     return rms >= min_rms
 
-def iter_length_prefixed_frames(byte_iter):
-    buffer = b""
-    for chunk in byte_iter:
-        if not chunk:
-            continue
-        buffer += chunk
-        while len(buffer) >= 4:
-            length = int.from_bytes(buffer[:4], "big")
-            if length == 0:
-                return
-            if len(buffer) < 4 + length:
-                break
-            frame = buffer[4:4 + length]
-            buffer = buffer[4 + length:]
-            yield frame
+def parse_frames(buffer):
+    """
+    Parse the typed binary frame protocol used by /process_web_stream_binary.
+
+    Frame format: [4-byte big-endian length][1-byte type][payload]
+        type 0x01 = WAV audio chunk
+        type 0x02 = JSON metadata (transcription, text, done, error)
+    Sentinel: 4 zero bytes (end of stream).
+
+    Falls back to the legacy untyped protocol ([4B length][WAV payload]).
+    Returns (frames, remaining_buffer, done) where frames is a list of
+    ("audio"|"meta", payload_bytes).
+    """
+    frames = []
+    offset = 0
+    done = False
+    while len(buffer) - offset >= 4:
+        length = int.from_bytes(buffer[offset:offset + 4], "big")
+        if length == 0:  # sentinel
+            done = True
+            offset += 4
+            break
+        if length > 10 * 1024 * 1024:  # corrupt stream guard
+            done = True
+            break
+        if len(buffer) - offset - 4 < length:
+            break  # partial frame — wait for more bytes
+        first = buffer[offset + 4]
+        if first in (0x01, 0x02):
+            ftype = "audio" if first == 0x01 else "meta"
+            frames.append((ftype, buffer[offset + 5:offset + 4 + length]))
+        else:
+            # Legacy untyped payload: WAV audio
+            frames.append(("audio", buffer[offset + 4:offset + 4 + length]))
+        offset += 4 + length
+    return frames, buffer[offset:], done
 
 def print_metrics(metrics: dict, network_time: float, record_time: float, models: dict = None):
     """Print detailed latency breakdown."""
@@ -379,10 +401,9 @@ def print_metrics(metrics: dict, network_time: float, record_time: float, models
 def main():
     """
     Real-time speech-to-speech client.
-    
+
     Modes:
-        (default):   TRUE STREAMING - audio plays while LLM is still generating
-                     Achieves sub-1s first-audio latency
+        (default):   STREAMING - audio plays while LLM is still generating
         --batch:     BATCH - waits for full response before playing (legacy)
     """
     parser = argparse.ArgumentParser(description="Speech-to-Speech Client")
@@ -403,23 +424,13 @@ def main():
     
     try:
         if not use_http:
-            if args.streaming:
-                process_name = "process_speech_streaming" if args.legacy_compression else "process_speech_streaming_raw"
-            else:
-                process_name = "process_speech" if args.legacy_compression else "process_speech_raw"
+            # Call the GPU class directly — going through the wrapper
+            # functions adds an extra Modal hop (and latency) per request.
             try:
-                process_func = modal.Function.from_name("speech-to-speech", process_name)
+                service = modal.Cls.from_name("speech-to-speech", "SpeechToSpeechService")()
             except modal.exception.NotFoundError:
-                if not args.legacy_compression:
-                    fallback_name = "process_speech_streaming" if args.streaming else "process_speech"
-                    print(f"⚠️ Raw endpoint missing. Falling back to {fallback_name}.")
-                    args.legacy_compression = True
-                    process_func = modal.Function.from_name("speech-to-speech", fallback_name)
-                else:
-                    raise
-    except modal.exception.NotFoundError:
-        print("❌ Error: App not deployed. Run 'modal deploy modular_main.py' first.")
-        sys.exit(1)
+                print("❌ Error: App not deployed. Run 'modal deploy main.py' first.")
+                sys.exit(1)
     
     if not use_http:
         print("✅ Connected to Modal services.")
@@ -469,7 +480,6 @@ def main():
             
             if args.streaming:
                 # STREAMING MODE: Play audio chunks as they arrive
-                # Optimized for sub-1s first-audio latency
                 print("🚀 Processing (streaming)...")
                 
                 transcription = ""
@@ -481,24 +491,59 @@ def main():
                     stream_url = args.http_stream_url or args.http_url
                     headers = {
                         "Content-Type": "application/octet-stream",
-                        "x-audio-format": "wav",
+                        # Streaming raw mode sends unframed PCM; legacy mode sends WAV
+                        "x-audio-format": "wav" if args.legacy_compression else "pcm",
                         "x-sample-rate": str(SAMPLE_RATE),
                         "x-channels": "1",
                         "x-sample-width": "2",
                     }
+                    http_buffer = b""
+                    stream_done = False
                     with requests.post(stream_url, data=payload_bytes, headers=headers, stream=True) as resp:
                         if resp.status_code != 200:
                             print(f"❌ HTTP error: {resp.status_code} {resp.text[:200]}")
                             continue
-                        for frame in iter_length_prefixed_frames(resp.iter_content(chunk_size=4096)):
-                            if first_audio_received is None:
-                                first_audio_received = time.time() - t0
-                                print(f"   ⚡ First audio at {first_audio_received:.2f}s")
-                            player.add_chunk(frame)
-                            audio_chunks_played += 1
+                        for raw in resp.iter_content(chunk_size=4096):
+                            if raw:
+                                http_buffer += raw
+                            frames, http_buffer, frame_done = parse_frames(http_buffer)
+                            if frame_done:
+                                stream_done = True
+                            for frame_type, data in frames:
+                                if frame_type == "audio":
+                                    if first_audio_received is None:
+                                        first_audio_received = time.time() - t0
+                                        print(f"   ⚡ First audio at {first_audio_received:.2f}s")
+                                    player.add_chunk(data)
+                                    audio_chunks_played += 1
+                                else:
+                                    try:
+                                        meta = json.loads(data.decode("utf-8"))
+                                    except Exception:
+                                        continue
+                                    meta_type = meta.get("type", "")
+                                    if meta_type == "transcription":
+                                        transcription = meta.get("transcription", "")
+                                        print(f"\n📝 You said: \"{transcription}\"")
+                                    elif meta_type == "text":
+                                        response += meta.get("text", "")
+                                    elif meta_type == "done":
+                                        response = meta.get("response", "") or response
+                                        metrics = meta.get("metrics", {})
+                                        stream_done = True
+                                    elif meta_type == "error":
+                                        print(f"❌ Error: {meta.get('error', 'Unknown')}")
+                                        stream_done = True
+                            if stream_done:
+                                break
                     player.wait_for_completion()
                 else:
-                    for chunk in process_func.remote_gen(payload_bytes):
+                    stream_kwargs = (
+                        {"raw_input": True, "compress_output": False, "raw_pcm_output": True}
+                        if not args.legacy_compression
+                        else {}
+                    )
+                    for chunk in service.process_streaming.remote_gen(payload_bytes, **stream_kwargs):
                         chunk_type = chunk.get("type", "")
                         if chunk_type == "transcription":
                             transcription = chunk.get("transcription", "")
@@ -557,7 +602,12 @@ def main():
                     print(f"✅ Response received in {network_time:.2f}s")
                     play_audio(audio_response)
                 else:
-                    result = process_func.remote(payload_bytes)
+                    process_kwargs = (
+                        {"raw_input": True, "compress_output": False}
+                        if not args.legacy_compression
+                        else {}
+                    )
+                    result = service.process.remote(payload_bytes, **process_kwargs)
                     network_time = time.time() - t0
                     if isinstance(result, dict):
                         audio_response = result.get("audio", b"")

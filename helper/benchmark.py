@@ -90,6 +90,23 @@ class BenchmarkSummary:
     model_config: Optional[Dict[str, str]] = None
 
 
+APP_NAME = "speech-to-speech"
+
+
+@dataclass
+class StreamingBenchmarkResult:
+    """Single streaming run: client-side TTFA + total time, server metrics attached."""
+    audio_file: str
+    audio_duration: float
+    ttfa_client: float          # request -> first audio chunk arrived (client clock, s)
+    total_time: float           # request -> stream finished (s)
+    chunks: int
+    server_first_audio: Optional[float] = None
+    server_total: Optional[float] = None
+    response: str = ""
+    success: bool = True
+
+
 def generate_test_audio(duration: float = 3.0, sample_rate: int = 16000) -> bytes:
     """Generate a simple sine wave test audio (for latency testing only)"""
     num_samples = int(duration * sample_rate)
@@ -196,7 +213,7 @@ def run_benchmark(
     
     # Connect to Modal service
     print("🔌 Connecting to Modal service...")
-    SpeechToSpeechService = modal.Cls.from_name("speech-to-speech", "SpeechToSpeechService")
+    SpeechToSpeechService = modal.Cls.from_name(APP_NAME, "SpeechToSpeechService")
     service = SpeechToSpeechService()
     
     results = []
@@ -215,6 +232,110 @@ def run_benchmark(
         print(f"✓ {result.total_time:.2f}s (RTF: {result.rtf:.2f})")
     
     return results, model_config
+
+
+def run_streaming_once(svc, audio_bytes: bytes, audio_file: str = "test") -> StreamingBenchmarkResult:
+    """One streaming call. TTFA is stamped client-side on the first audio chunk."""
+    audio_duration = get_audio_duration(audio_bytes)
+    t0 = time.time()
+    ttfa = None
+    chunks = 0
+    server_first_audio = None
+    server_total = None
+    response = ""
+    success = False
+    for chunk in svc.process_streaming.remote_gen(
+        audio_bytes, raw_input=True, compress_output=False, raw_pcm_output=True
+    ):
+        ctype = chunk.get("type", "")
+        if ctype == "audio":
+            chunks += 1
+            if ttfa is None:
+                ttfa = time.time() - t0
+        elif ctype == "done":
+            success = True
+            m = chunk.get("metrics", {})
+            server_first_audio = m.get("first_audio_time")
+            server_total = m.get("total_time")
+            response = chunk.get("response", "")
+    total_time = time.time() - t0
+    return StreamingBenchmarkResult(
+        audio_file=audio_file,
+        audio_duration=audio_duration,
+        ttfa_client=ttfa if ttfa is not None else total_time,
+        total_time=total_time,
+        chunks=chunks,
+        server_first_audio=server_first_audio,
+        server_total=server_total,
+        response=response,
+        success=success,
+    )
+
+
+def run_streaming_benchmark(
+    audio_bytes: bytes,
+    audio_file: str = "test",
+    iterations: int = 5,
+    warmup: bool = True,
+) -> List[StreamingBenchmarkResult]:
+    """Benchmark the streaming path. Headline metric: time-to-first-audio (TTFA)."""
+    import statistics
+
+    print("🔌 Connecting to Modal streaming path (SpeechToSpeechService.process_streaming)...")
+    svc = modal.Cls.from_name(APP_NAME, "SpeechToSpeechService")()
+
+    if warmup:
+        for i in range(2):
+            print(f"   🔥 Warmup run {i + 1}/2 (not counted)...")
+            run_streaming_once(svc, audio_bytes)
+
+    print(f"\n📊 Running {iterations} streaming benchmark iterations...")
+    results = []
+    for i in range(iterations):
+        print(f"   Run {i+1}/{iterations}...", end=" ", flush=True)
+        r = run_streaming_once(svc, audio_bytes, audio_file)
+        results.append(r)
+        status = "✓" if r.success else "⚠️ no done event"
+        print(f"{status} TTFA {r.ttfa_client:.2f}s | total {r.total_time:.2f}s | chunks={r.chunks}")
+
+    if results:
+        ttfas = sorted(r.ttfa_client for r in results)
+        totals = sorted(r.total_time for r in results)
+        n = len(results)
+        ok = sum(1 for r in results if r.success)
+        print("\n⚡ STREAMING SUMMARY (client-side)")
+        print("-" * 50)
+        print(f"   Runs:              {n} ({ok} successful)")
+        print(f"   Avg TTFA:          {statistics.mean(ttfas):.3f}s")
+        print(f"   TTFA p50:          {ttfas[int(n * 0.5)]:.3f}s")
+        print(f"   TTFA p95:          {ttfas[min(int(n * 0.95), n - 1)]:.3f}s")
+        print(f"   Total p50:         {totals[int(n * 0.5)]:.3f}s")
+        print(f"   Server TTFA avg:   "
+              f"{statistics.mean([r.server_first_audio or 0.0 for r in results]):.3f}s")
+    return results
+
+
+def print_comparison(batch_results, streaming_results) -> None:
+    """Streaming vs batch on the same deployment and fixture."""
+    import statistics
+
+    if not batch_results or not streaming_results:
+        return
+    batch_total = statistics.mean([r.total_time for r in batch_results])
+    stream_ttfa = statistics.mean([r.ttfa_client for r in streaming_results])
+    stream_total = statistics.mean([r.total_time for r in streaming_results])
+    print("\n" + "=" * 70)
+    print("📉 STREAMING vs BATCH (same deployment, same fixture)")
+    print("-" * 70)
+    print(f"   Batch avg total:            {batch_total:.3f}s")
+    print(f"   Streaming avg TTFA:         {stream_ttfa:.3f}s")
+    print(f"   Streaming avg total:        {stream_total:.3f}s")
+    if batch_total > 0:
+        print(f"   TTFA improvement vs batch:  "
+              f"{100 * (batch_total - stream_ttfa) / batch_total:.1f}%")
+        print(f"   Total-time improvement:     "
+              f"{100 * (batch_total - stream_total) / batch_total:.1f}%")
+    print("=" * 70)
 
 
 def calculate_summary(results: List[BenchmarkResult], model_config: Optional[Dict[str, str]] = None) -> BenchmarkSummary:
@@ -319,17 +440,20 @@ def print_results(results: List[BenchmarkResult], summary: BenchmarkSummary):
     print("\n" + "=" * 70)
 
 
-def save_results(results: List[BenchmarkResult], summary: BenchmarkSummary, output_file: str):
+def save_results(results: List[BenchmarkResult], summary: Optional[BenchmarkSummary],
+                 output_file: str, streaming_results: Optional[List[StreamingBenchmarkResult]] = None):
     """Save results to JSON file"""
     data = {
-        "summary": asdict(summary),
+        "summary": asdict(summary) if summary is not None else None,
         "results": [asdict(r) for r in results],
-        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+        "streaming_results": [asdict(r) for r in (streaming_results or [])],
+        "mode": "batch+streaming" if streaming_results else "batch",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    
+
     with open(output_file, "w") as f:
         json.dump(data, f, indent=2)
-    
+
     print(f"\n💾 Results saved to {output_file}")
 
 
@@ -390,7 +514,8 @@ Add your audio files here for accent testing:
     
     # Find audio files with transcriptions
     all_results = []
-    
+    last_model_config = None
+
     for wav_file in benchmark_dir.glob("*.wav"):
         txt_file = wav_file.with_suffix(".txt")
         expected = txt_file.read_text().strip() if txt_file.exists() else None
@@ -411,7 +536,7 @@ Add your audio files here for accent testing:
         last_model_config = model_config
     
     if all_results:
-        summary = calculate_summary(all_results, last_model_config if 'last_model_config' in dir() else None)
+        summary = calculate_summary(all_results, last_model_config)
         print_results(all_results, summary)
         save_results(all_results, summary, "benchmark_accent_results.json")
     else:
@@ -425,6 +550,8 @@ def main():
     parser.add_argument("--iterations", type=int, default=5, help="Number of iterations (default: 5)")
     parser.add_argument("--quick", action="store_true", help="Quick latency test with synthetic audio")
     parser.add_argument("--accent-test", action="store_true", help="Run accent understanding benchmark")
+    parser.add_argument("--mode", choices=["batch", "streaming", "both"], default="both",
+                        help="batch = sequential pipeline; streaming = TTFA benchmark (default: both)")
     parser.add_argument("--output", type=str, default="benchmark_results.json", help="Output JSON file")
     parser.add_argument("--no-warmup", action="store_true", help="Skip warmup run")
     
@@ -460,25 +587,40 @@ def main():
             print("❌ No audio file specified. Use --audio or --quick")
             print("\nUsage examples:")
             print("  python benchmark.py --audio input.wav --iterations 10")
-            print("  python benchmark.py --quick")
+            print("  python benchmark.py --quick --mode streaming")
             print("  python benchmark.py --accent-test")
             return
     
     # Run benchmark
-    results, model_config = run_benchmark(
-        audio_bytes,
-        audio_name,
-        iterations=args.iterations,
-        expected_text=args.expected,
-        warmup=not args.no_warmup
-    )
-    
+    batch_results: List[BenchmarkResult] = []
+    model_config = None
+    streaming_results: Optional[List[StreamingBenchmarkResult]] = None
+
+    if args.mode in ("batch", "both"):
+        batch_results, model_config = run_benchmark(
+            audio_bytes,
+            audio_name,
+            iterations=args.iterations,
+            expected_text=args.expected,
+            warmup=not args.no_warmup,
+        )
+    if args.mode in ("streaming", "both"):
+        streaming_results = run_streaming_benchmark(
+            audio_bytes,
+            audio_name,
+            iterations=args.iterations,
+            warmup=not args.no_warmup,
+        )
+
     # Calculate and print summary
-    summary = calculate_summary(results, model_config)
-    print_results(results, summary)
-    
-    # Save results
-    save_results(results, summary, args.output)
+    summary = calculate_summary(batch_results, model_config) if batch_results else None
+    if summary is not None:
+        print_results(batch_results, summary)
+    if args.mode == "both":
+        print_comparison(batch_results, streaming_results)
+
+    if summary is not None or streaming_results is not None:
+        save_results(batch_results, summary, args.output, streaming_results)
 
 
 if __name__ == "__main__":
