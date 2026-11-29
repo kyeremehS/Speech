@@ -8,7 +8,7 @@ Streaming responses start after the first speakable sentence; later sentences ar
 
 ## Key Features
 
-- ✅ **Streamed responses**: LLM tokens flow through a sentence chunker to a TTS worker thread; first audio plays while the LLM is still generating
+- ✅ **Streamed responses**: LLM tokens flow through a sentence chunker to a TTS worker thread — sentence synthesis starts before the LLM finishes generating (verified 10/10 in benchmarks)
 - ✅ **Sentence-level chunking**: natural speech boundaries, ultra-aggressive first chunk for fast time-to-first-audio
 - ✅ **Modular architecture**: base classes + registry for easy model swapping
 - ✅ **Config-based model selection**: choose models via environment variables
@@ -24,22 +24,28 @@ Latency targets on a **warm container** (see `docs/LATENCY.md`):
 | Metric | Target |
 |--------|--------|
 | First LLM token | < 500 ms |
-| First audible audio (TTFA) | < 2 s (stretch: < 800 ms on the streaming path) |
-| Overlap | audio produced while LLM is still generating |
+| First audible audio (TTFA) | < 2 s after ASR completion, server-side (stretch: < 800 ms) |
+| Overlap | sentence synthesis starts before LLM completion |
 
-**Measured results** (Modal A10G, real-speech fixture, n=10 per mode, two
-sessions — full methodology and verbatim output in `docs/BENCHMARKS.md`):
+**Measured results** (Modal A10G, n=10 per mode, two sessions — full
+methodology and verbatim output in `docs/BENCHMARKS.md`):
 
 - **TTFA (perceived latency)**: streaming TTFA p50 3.69–3.81 s client-side,
   12.0–48.4% below batch total p50 across two sessions. Server-side
-  **ASR-completion → first audio: 1.73 s avg** (streaming) vs 3.01 s (batch).
+  **ASR-completion → first audio: 1.73 s avg** (streaming) vs 3.01 s (batch) —
+  ≈ 42.5% faster after transcription. This is a TTFA metric, not total
+  conversation time.
 - **This is a TTFA win, not a total-time win**: streaming *total* p50 vs
   batch ranged from +12.1% to −23.9% between sessions (per-sentence Chatterbox
   synthesis costs total throughput). Quote the metric you mean.
 - **Overlap**: sentence synthesis started before LLM completion in **10/10**
   runs in both sessions; first audio beat LLM completion in only 0–1/10
-  (Chatterbox is slower than GPT-OSS-20B — see docs for the breakdown).
-- ASR on a real human recording: WER 9.09%.
+  (Chatterbox is slower than GPT-OSS-20B — see docs for the breakdown). So
+  the verified claim is "synthesis overlaps generation", not "audio plays
+  during generation".
+- **Latency fixture** is synthesized voice (known text, multi-sentence
+  response). ASR accuracy was measured separately on a real human recording:
+  WER 9.09%.
 
 Reproduce with `python helper/benchmark.py --audio <fixture> --mode both`.
 
@@ -90,7 +96,7 @@ python helper/client.py --http-stream-url <url>   # HTTP binary transport
 
 Features:
 - Live microphone input with VAD; stops after 350 ms of silence
-- Streaming mode: audio plays while the LLM is still generating
+- Streaming mode: sentence-by-sentence playback; synthesis starts before the LLM finishes generating
 - Modal RPC raw-PCM fast path by default (MP3/WAV fallback paths included)
 
 ### 5. Call the Deployed Service Programmatically
@@ -228,7 +234,7 @@ modal app logs speech-to-speech --tail 100
 
 Full per-stage breakdowns and the batch-vs-streaming comparison live in
 `docs/BENCHMARKS.md`. With `scaledown_window=300` one container stays active
-between calls. Numbers are from the documented real-speech procedure — re-run
+between calls. Numbers are from the documented benchmark procedure — re-run
 it on your own hardware before quoting them.
 
 ## Troubleshooting

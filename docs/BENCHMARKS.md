@@ -170,7 +170,9 @@ What two sessions establish (and what they don't):
 - **Holds in both sessions**: streaming reduces time-to-first-audio
   (TTFA p50 12.0–48.4% below batch total p50, depending on batch variance),
   and server-side **post-ASR TTFA is 1.73 s avg** in streaming vs 3.01 s in
-  batch — the sub-2 s "after ASR completion" target is met server-side.
+  batch — 1.729 vs 3.005 s ≈ **42.5% faster after transcription**
+  (post-ASR, server-side — not a reduction in total conversation time),
+  meeting the sub-2 s "after ASR completion" target.
 - **Holds in both sessions**: sentence synthesis starts before LLM completion
   (10/10), while first audio beats LLM completion rarely (0–1/10) — Chatterbox
   is slower than GPT-OSS-20B.
