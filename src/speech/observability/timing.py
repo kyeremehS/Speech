@@ -28,11 +28,19 @@ class EventLog:
 
     def mark(self, name: str, at: Optional[float] = None) -> float:
         ts = at if at is not None else time.time()
-        # Keep first occurrence for first-token/first-audio semantics.
-        if name not in (PipelineEvents.LLM_FIRST_TOKEN, PipelineEvents.TTS_FIRST_AUDIO):
-            self.events[name] = ts
-        else:
+        # First-occurrence semantics: first-token, first-audio, and the
+        # per-sentence events (overwritten by later sentences otherwise,
+        # which makes overlap verification from the event log impossible).
+        if name in (
+            PipelineEvents.LLM_FIRST_TOKEN,
+            PipelineEvents.TTS_FIRST_AUDIO,
+            PipelineEvents.SENTENCE_READY,
+            PipelineEvents.TTS_STARTED,
+            PipelineEvents.AUDIO_SENT,
+        ):
             self.events.setdefault(name, ts)
+        else:
+            self.events[name] = ts
         return ts
 
     def elapsed(self, name: str) -> Optional[float]:

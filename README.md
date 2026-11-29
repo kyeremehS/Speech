@@ -27,13 +27,17 @@ Latency targets on a **warm container** (see `docs/LATENCY.md`):
 | First audible audio (TTFA) | < 2 s (stretch: < 800 ms on the streaming path) |
 | Overlap | audio produced while LLM is still generating |
 
-**No measured results are published in this README.** Run the benchmark and record before/after numbers in `docs/BENCHMARKS.md`:
+**Measured results** (Modal A10G, real-speech fixture, n=10, warm — full
+methodology and verbatim output in `docs/BENCHMARKS.md`):
 
-```bash
-python helper/benchmark.py --quick --mode both   # batch + streaming, TTFA + comparison
-```
+- Streaming TTFA p50: **3.686 s** client-side (server-side avg 1.659 s)
+- Batch total p50: 7.147 s → **streaming TTFA is 48.4% lower (p50)**
+- Overlap: sentence synthesis started before LLM completion in **10/10** runs;
+  first audio beat LLM completion in 1/10 (Chatterbox TTS is slower than
+  GPT-OSS-20B — see docs for the breakdown)
+- ASR on a real human recording: WER 9.09%
 
-The benchmark reports batch total time, streaming client-side TTFA (p50/p95), and the streaming-vs-batch improvement on the same deployment and fixture.
+Reproduce with `python helper/benchmark.py --audio <fixture> --mode both`.
 
 ## Models
 
@@ -210,13 +214,18 @@ modal app logs speech-to-speech --tail 100
 
 ## Performance
 
-| Scenario | Expected time |
-|----------|---------------|
+| Scenario | Measured (Modal A10G, warm, p50) |
+|----------|------------------|
 | Cold start (model loading) | 40–60 s |
-| Warm batch request | ~3–7 s (ASR 1–3 s, LLM 0.5–1.5 s, TTS 1–2 s) |
-| Warm streaming TTFA | target < 2 s — measure, don't assume |
+| Batch, short response | ~1–3 s |
+| Batch, multi-sentence response (~300 chars) | ~7 s (Chatterbox TTS-bound, RTF 2.5x) |
+| Streaming TTFA (server-side) | ~1.7 s avg |
+| Streaming TTFA (client-side) | ~3.7 s p50 |
 
-With `scaledown_window=300` one container stays active between calls. These are expectations, not measurements: run `helper/benchmark.py` on your hardware and record results in `docs/BENCHMARKS.md`.
+Full per-stage breakdowns and the batch-vs-streaming comparison live in
+`docs/BENCHMARKS.md`. With `scaledown_window=300` one container stays active
+between calls. Numbers are from the documented real-speech procedure — re-run
+it on your own hardware before quoting them.
 
 ## Troubleshooting
 

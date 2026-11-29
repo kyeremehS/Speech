@@ -40,7 +40,8 @@ class GptOssGroqLLM(LLMModel):
         try:
             stream = self.client.chat.completions.create(
                 model="openai/gpt-oss-20b",
-                max_tokens=150,
+                max_tokens=300,           # gpt-oss reasoning tokens count toward this budget
+                reasoning_effort="low",   # keep reasoning short so content is not truncated
                 temperature=0.6,
                 stream=True,
                 stop=["\n\n", "User:", "Human:"],

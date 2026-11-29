@@ -2,76 +2,138 @@
 
 Every latency optimization records before/after on the same fixture here.
 
-## Baseline (revamp Phase 1, local, no GPU)
+## Canonical procedure (real speech)
 
-- `pytest tests/unit tests/integration/test_frames.py`: 20 passed.
-- No live Modal numbers captured in this phase (deploy untouched).
+One fixture drives both paths through the same deployed container and model
+configuration. Two fixtures live in `benchmark_data/`:
 
-## Phase 2 (concurrency + error handling, local, no GPU)
-
-- Changes: TTS worker thread + bounded sentence queue in `run_streaming`
-  (explicit LLM/TTS overlap), typed error mapping (`ASRError`/`LLMError`/
-  `TTSError`), `event_log` persisted in done metrics, Qwen3 streamer timeout,
-  model defaults switched to registered models (nemo / llama31-groq /
-  chatterbox), client HTTP streaming frame-parser fix.
-- Tests: `pytest tests` — run before opening a PR; new suites cover overlap,
-  LLM/TTS failure paths, empty transcription, chunker edges, frame edge cases,
-  registry defaults.
-
-## First live run (Modal, A10G, 2026-11-28)
-
-- Deployment: `modal deploy main.py` — nemo ASR + llama31-groq LLM +
-  chatterbox TTS, one A10G container, `scaledown_window=300`.
-- Fixture: `--quick` synthetic 3 s sine wave (transcribes empty → the LLM
-  fallback sentence "I didn't catch that." → a single TTS chunk). With a
-  single-sentence response, streaming TTFA == total by construction, so this
-  fixture measures pipeline + transport overhead, not multi-sentence overlap.
-- Tests at time of run: `pytest tests` → 33 passed.
-
-| Metric (n=10 each, warm) | Batch | Streaming |
+| Fixture | What it is | Used for |
 |---|---|---|
-| Client total / TTFA avg | 0.96–1.81 s | 2.21 s |
-| Client p50 | 0.94–1.35 s | 2.18–2.40 s |
-| Client p95 | 1.18–2.97 s | 2.63–2.87 s |
-| Server TTFA (from done metrics) | — | **0.565–0.575 s** |
-| RTF | 0.32–0.55x | — |
+| `ocean_facts.wav` + `.txt` | Synthesized voice (Windows SAPI, 16 kHz mono), known text; the utterance *asks for two facts* so the response is multi-sentence | TTFA, overlap verification, batch-vs-streaming |
+| `ldc93s1.wav` + `.txt` | Real human recording (TIMIT LDC93S1, 16 kHz), known transcript | ASR accuracy (WER/CER) on real speech |
 
-Findings:
+Create or replace fixtures:
 
-- **Server-side TTFA ≈ 0.57 s** — the pipeline itself (ASR 0.07 s + Groq
-  fallback TTFT + first TTS chunk 0.44 s) meets the <2 s target with margin.
-- Client-perceived TTFA adds ~1.2–2.5 s of Modal RPC + network transport from
-  the benchmark machine; this varies between runs (batch p95 swung 1.2→4.5 s
-  across runs) and is not pipeline latency. Measure from a stable network.
-- Client now calls `SpeechToSpeechService.process_streaming` directly (the
-  `process_speech_streaming_raw` wrapper added an extra Modal hop).
-- Image fixes needed to get a working container: `pyarrow==17.0.0` +
-  `datasets<4` (NeMo's chain downgrades numpy to 1.26.x), `onnxruntime`
-  (chatterbox watermarker), `setuptools<81` (pkg_resources removed in
-  setuptools>=81 → resemble-perth silent import failure).
-- Next: re-run with real-speech fixtures (`--audio <file>`) so the response
-  has multiple sentences and TTFA < total demonstrates chunked streaming.
+```powershell
+# synthesized voice fixture (Windows SAPI, 16 kHz mono)
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 16, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$s.SetOutputToWaveFile("$pwd\benchmark_data\ocean_facts.wav", $fmt)
+$s.Speak("Tell me two interesting facts about the ocean.")
+$s.Dispose()
+Set-Content benchmark_data\ocean_facts.txt "Tell me two interesting facts about the ocean." -NoNewline
+```
 
-## Addendum: LLM swap (2026-11-28, post-live-run)
+A human recording may replace either file — keep the `.txt` transcript beside
+the `.wav`.
 
-- Groq retired `llama-3.1-8b-instant` (404 on first real API call); the
-  registry key is now `gpt-oss-groq` → `openai/gpt-oss-20b`, and all
-  defaults/docs/tests were updated with it.
-- Live round-trip verification with synthesized speech (SAPI 16 kHz WAV):
-  transcription correct, LLM responded in 0.36 s, server first-audio 2.49 s
-  (batch, full-response TTS). `GROQ LLM LIVE: True`.
-- Ops note: after changing a Modal secret or redeploying code, existing warm
-  containers (scaledown_window=300) keep serving the old version — force
-  `modal app stop <app> --yes` before verifying, or stale behavior looks
-  like a bug.
+Run (warm container; 10 measured iterations per mode after warm-up):
 
-## Template for future entries
+```bash
+# ASR accuracy on a real human recording
+python helper/benchmark.py --audio benchmark_data/ldc93s1.wav \
+    --expected "She had your dark suit in greasy wash water all year." \
+    --mode batch --iterations 3
+
+# latency + overlap: batch and streaming on the same fixture
+python helper/benchmark.py --audio benchmark_data/ocean_facts.wav \
+    --expected "Tell me two interesting facts about the ocean." \
+    --mode both --iterations 10
+```
+
+Definitions:
+
+- **Client TTFA** — request sent → first audio chunk received (client clock).
+- **Server TTFA** — `first_audio_time` from the server event log (excludes
+  transport).
+- **Overlap (sentence 1 in TTS before llm_completed)** —
+  `event_log.sentence_ready < event_log.llm_completed`.
+- **Overlap (first audio before llm_completed)** —
+  `event_log.tts_first_audio < event_log.llm_completed`.
+- **Success** — stream ended with a `done` event.
+- **Percentiles** — nearest-rank: value at index `ceil(p/100·n) − 1` of the
+  sorted samples. Comparison percentages use p50 (robust to outliers).
+- TTFA/overlap statistics cover **successful runs only**.
+
+Rule: an experiment replaces a claim. Percentages not produced by this
+procedure (e.g. the pre-revamp "60%+ latency reduction", which was an MP3
+byte-size ratio) are not claims.
+
+## Results — real speech (Modal A10G, 2026-11-28)
+
+Models: NeMo RNNT 0.6B + GPT-OSS-20B (Groq) + ChatterboxTTS Turbo, one
+container, warm, n=10 per mode. Fixture: `ocean_facts.wav` (3.92 s). Raw
+output verbatim:
 
 ```text
-Date:
-Fixture: (audio file, duration, models: ASR/LLM/TTS, warm/cold)
-Before: TTFA=…s, ASR=…s, LLM TTFT=…s, TTS=…s, E2E=…s
-After:  TTFA=…s, ASR=…s, LLM TTFT=…s, TTS=…s, E2E=…s
-Delta:  …
-Notes:  which stage moved and why
+⚡ STREAMING SUMMARY (client-side)
+--------------------------------------------------
+   Runs:              10 (10 successful, 0 failed)
+   Percentiles:       nearest-rank (ceil(p*n)-1 on sorted samples)
+   Avg TTFA:          5.781s
+   TTFA p50:          3.686s
+   TTFA p95:          12.479s
+   Total p50:         6.282s
+   Total p95:         13.921s
+   Avg chunks:        3.80
+   Server TTFA avg:   1.659s
+   Overlap (sentence 1 in TTS before llm_completed):  10/10
+   Overlap (first audio before llm_completed):        1/10
+
+📈 BENCHMARK RESULTS (batch, same fixture)
+   Total Runs:        10
+   Avg Total Time:    9.844s
+   Min Total Time:    3.703s
+   Max Total Time:    28.138s
+   P50 (Median):      7.147s
+   P95:               28.138s
+   Real-Time Factor:  2.51x
+   ASR:  0.077s (2.1%)
+   LLM:  0.306s (8.2%)
+   TTS:  3.332s (89.7%)
+   ⚠️  Bottleneck: TTS (3.332s)
+   Word Error Rate (WER):  0.00%
+   Char Error Rate (CER):  0.00%
+
+📉 STREAMING vs BATCH (same deployment, same fixture, p50)
+   Batch total p50:            7.147s
+   Streaming TTFA p50:         3.686s
+   Streaming total p50:        6.282s
+   Batch server TTFA avg:      3.715s
+   Stream server TTFA avg:     1.659s
+   TTFA improvement vs batch:  48.4%
+   Total-time improvement:     12.1%
 ```
+
+ASR accuracy on the real human recording (`ldc93s1.wav`, n=3):
+**WER 9.09% / CER 3.85%** ("Good") — one substitution (in→and).
+
+Validated claims (this experiment only):
+
+- Streaming TTFA p50 is **48.4% lower** than batch total p50 on the same
+  fixture (3.686 s vs 7.147 s). This replaces the old unsupported "60%".
+- **Overlap 10/10**: sentence synthesis always starts before the LLM stream
+  completes. But **first audio beats LLM completion only 1/10** — GPT-OSS-20B
+  on Groq finishes the whole token stream (~0.3 s) faster than Chatterbox
+  synthesizes the first sentence (~0.5–1 s), so with this LLM+TTS pair the
+  client-visible win comes from sentence-level pipelining of TTS, not from
+  audio arriving during token generation. Streaming-TTS models (Inworld) or
+  slower LLMs change this balance — measure per configuration.
+
+Known limits, recorded honestly:
+
+- Chatterbox TTS is the bottleneck (89.7% of batch time; batch RTF 2.51x for
+  a ~300-char response — slower than real-time). Occasional multi-second
+  outliers (batch max 28 s) are why comparisons use p50.
+- Client TTFA (p50 3.686 s) exceeds server TTFA (avg 1.659 s) by ~2 s of
+  Modal RPC + network transport from the benchmark machine.
+- The prompt fixture is synthesized voice; swap in a human recording for
+  publication-grade numbers. ASR accuracy is validated on the real recording.
+
+## History (pre-revamp baseline, local, no GPU)
+
+- `pytest tests/unit tests/integration/test_frames.py`: 20 passed.
+- No live numbers; the README "60%+ latency reduction" claim of that era was
+  an MP3 byte-size ratio mislabeled as latency (see REVAMP_BLUEPRINT.md
+  §1.4) — retired by the experiment above.

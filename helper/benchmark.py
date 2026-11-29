@@ -56,6 +56,7 @@ class BenchmarkResult:
     expected_text: Optional[str] = None
     wer_score: Optional[float] = None
     cer_score: Optional[float] = None
+    server_first_audio: Optional[float] = None
     
     @property
     def rtf(self) -> float:
@@ -105,6 +106,10 @@ class StreamingBenchmarkResult:
     server_total: Optional[float] = None
     response: str = ""
     success: bool = True
+    # Overlap verification (requirement: audio begins before LLM completes),
+    # computed server-side from the persisted event log:
+    overlap_sentence_ready: Optional[bool] = None   # sentence 1 handed to TTS before llm_completed
+    overlap_audio: Optional[bool] = None            # first audio bytes produced before llm_completed
 
 
 def generate_test_audio(duration: float = 3.0, sample_rate: int = 16000) -> bytes:
@@ -146,15 +151,26 @@ def calculate_accuracy(transcription: str, expected: str) -> Dict[str, float]:
     """Calculate WER and CER if jiwer is available"""
     if not HAS_JIWER or not expected:
         return {"wer": None, "cer": None}
-    
-    # Normalize text
-    trans_norm = transcription.lower().strip()
-    exp_norm = expected.lower().strip()
-    
+
+    # Normalize: lowercase, strip punctuation (it would otherwise inflate WER)
+    strip_punct = str.maketrans("", "", ".,!?;:'\"-()")
+    trans_norm = transcription.lower().strip().translate(strip_punct)
+    exp_norm = expected.lower().strip().translate(strip_punct)
+
     return {
         "wer": wer(exp_norm, trans_norm),
         "cer": cer(exp_norm, trans_norm)
     }
+
+
+def nearest_rank(sorted_values: List[float], p: float) -> float:
+    """Nearest-rank percentile: value at index ceil(p/100 * n) - 1 of sorted samples."""
+    import math
+
+    if not sorted_values:
+        return 0.0
+    idx = max(0, min(math.ceil(p / 100 * len(sorted_values)) - 1, len(sorted_values) - 1))
+    return sorted_values[idx]
 
 
 def run_single_benchmark(
@@ -198,7 +214,8 @@ def run_single_benchmark(
         output_duration=result["metrics"]["output_duration"],
         expected_text=expected_text,
         wer_score=accuracy["wer"],
-        cer_score=accuracy["cer"]
+        cer_score=accuracy["cer"],
+        server_first_audio=result["metrics"].get("first_audio_time"),
     ), model_config)
 
 
@@ -244,6 +261,8 @@ def run_streaming_once(svc, audio_bytes: bytes, audio_file: str = "test") -> Str
     server_total = None
     response = ""
     success = False
+    overlap_sentence_ready = None
+    overlap_audio = None
     for chunk in svc.process_streaming.remote_gen(
         audio_bytes, raw_input=True, compress_output=False, raw_pcm_output=True
     ):
@@ -257,6 +276,17 @@ def run_streaming_once(svc, audio_bytes: bytes, audio_file: str = "test") -> Str
             m = chunk.get("metrics", {})
             server_first_audio = m.get("first_audio_time")
             server_total = m.get("total_time")
+            # Overlap verification from the server event log (relative seconds):
+            # did sentence 1 reach TTS, and did the first audio bytes exist,
+            # before LLM token generation completed?
+            event_log = m.get("event_log") or {}
+            sentence_ready = event_log.get("sentence_ready")
+            llm_completed = event_log.get("llm_completed")
+            tts_first = event_log.get("tts_first_audio")
+            if sentence_ready is not None and llm_completed is not None:
+                overlap_sentence_ready = sentence_ready < llm_completed
+            if tts_first is not None and llm_completed is not None:
+                overlap_audio = tts_first < llm_completed
             response = chunk.get("response", "")
     total_time = time.time() - t0
     return StreamingBenchmarkResult(
@@ -269,6 +299,8 @@ def run_streaming_once(svc, audio_bytes: bytes, audio_file: str = "test") -> Str
         server_total=server_total,
         response=response,
         success=success,
+        overlap_sentence_ready=overlap_sentence_ready,
+        overlap_audio=overlap_audio,
     )
 
 
@@ -299,42 +331,72 @@ def run_streaming_benchmark(
         print(f"{status} TTFA {r.ttfa_client:.2f}s | total {r.total_time:.2f}s | chunks={r.chunks}")
 
     if results:
-        ttfas = sorted(r.ttfa_client for r in results)
-        totals = sorted(r.total_time for r in results)
-        n = len(results)
-        ok = sum(1 for r in results if r.success)
+        ok = [r for r in results if r.success]
+        failed = len(results) - len(ok)
+        # TTFA stats cover successful runs only (failed streams have no audio
+        # and would otherwise poison the percentiles with their fallback time).
+        ttfas = sorted(r.ttfa_client for r in ok)
+        totals = sorted(r.total_time for r in ok)
+        server_ttfas = sorted(r.server_first_audio for r in ok if r.server_first_audio is not None)
+        n = len(ok)
+        overlaps_ready = sum(1 for r in ok if r.overlap_sentence_ready)
+        overlaps_audio = sum(1 for r in ok if r.overlap_audio)
+        avg_chunks = sum(r.chunks for r in ok) / n if n else 0.0
         print("\n⚡ STREAMING SUMMARY (client-side)")
         print("-" * 50)
-        print(f"   Runs:              {n} ({ok} successful)")
-        print(f"   Avg TTFA:          {statistics.mean(ttfas):.3f}s")
-        print(f"   TTFA p50:          {ttfas[int(n * 0.5)]:.3f}s")
-        print(f"   TTFA p95:          {ttfas[min(int(n * 0.95), n - 1)]:.3f}s")
-        print(f"   Total p50:         {totals[int(n * 0.5)]:.3f}s")
-        print(f"   Server TTFA avg:   "
-              f"{statistics.mean([r.server_first_audio or 0.0 for r in results]):.3f}s")
+        print(f"   Runs:              {len(results)} ({n} successful, {failed} failed)")
+        if n:
+            print(f"   Percentiles:       nearest-rank (ceil(p*n)-1 on sorted samples)")
+            print(f"   Avg TTFA:          {statistics.mean(ttfas):.3f}s")
+            print(f"   TTFA p50:          {nearest_rank(ttfas, 50):.3f}s")
+            print(f"   TTFA p95:          {nearest_rank(ttfas, 95):.3f}s")
+            print(f"   Total p50:         {nearest_rank(totals, 50):.3f}s")
+            print(f"   Total p95:         {nearest_rank(totals, 95):.3f}s")
+            print(f"   Avg chunks:        {avg_chunks:.2f}")
+            if server_ttfas:
+                print(f"   Server TTFA avg:   {statistics.mean(server_ttfas):.3f}s")
+            print(f"   Overlap (sentence 1 in TTS before llm_completed):  "
+                  f"{overlaps_ready}/{n}")
+            print(f"   Overlap (first audio before llm_completed):        "
+                  f"{overlaps_audio}/{n}")
     return results
 
 
 def print_comparison(batch_results, streaming_results) -> None:
-    """Streaming vs batch on the same deployment and fixture."""
+    """Streaming vs batch on the same deployment and fixture.
+
+    Improvement percentages use p50 (nearest-rank), which is robust to the
+    occasional multi-second TTS/network outlier that skews means.
+    """
     import statistics
 
     if not batch_results or not streaming_results:
         return
-    batch_total = statistics.mean([r.total_time for r in batch_results])
-    stream_ttfa = statistics.mean([r.ttfa_client for r in streaming_results])
-    stream_total = statistics.mean([r.total_time for r in streaming_results])
+    ok_stream = [r for r in streaming_results if r.success]
+    batch_p50 = nearest_rank(sorted(r.total_time for r in batch_results), 50)
+    stream_ttfa_p50 = nearest_rank(sorted(r.ttfa_client for r in ok_stream), 50) if ok_stream else 0.0
+    stream_total_p50 = nearest_rank(sorted(r.total_time for r in ok_stream), 50) if ok_stream else 0.0
+    batch_server_ttfa = [
+        r.server_first_audio for r in batch_results if r.server_first_audio is not None
+    ]
+    stream_server_ttfa = [
+        r.server_first_audio for r in ok_stream if r.server_first_audio is not None
+    ]
     print("\n" + "=" * 70)
-    print("📉 STREAMING vs BATCH (same deployment, same fixture)")
+    print("📉 STREAMING vs BATCH (same deployment, same fixture, p50)")
     print("-" * 70)
-    print(f"   Batch avg total:            {batch_total:.3f}s")
-    print(f"   Streaming avg TTFA:         {stream_ttfa:.3f}s")
-    print(f"   Streaming avg total:        {stream_total:.3f}s")
-    if batch_total > 0:
+    print(f"   Batch total p50:            {batch_p50:.3f}s")
+    print(f"   Streaming TTFA p50:         {stream_ttfa_p50:.3f}s")
+    print(f"   Streaming total p50:        {stream_total_p50:.3f}s")
+    if batch_server_ttfa:
+        print(f"   Batch server TTFA avg:      {statistics.mean(batch_server_ttfa):.3f}s")
+    if stream_server_ttfa:
+        print(f"   Stream server TTFA avg:     {statistics.mean(stream_server_ttfa):.3f}s")
+    if batch_p50 > 0 and stream_ttfa_p50:
         print(f"   TTFA improvement vs batch:  "
-              f"{100 * (batch_total - stream_ttfa) / batch_total:.1f}%")
+              f"{100 * (batch_p50 - stream_ttfa_p50) / batch_p50:.1f}%")
         print(f"   Total-time improvement:     "
-              f"{100 * (batch_total - stream_total) / batch_total:.1f}%")
+              f"{100 * (batch_p50 - stream_total_p50) / batch_p50:.1f}%")
     print("=" * 70)
 
 
@@ -349,9 +411,7 @@ def calculate_summary(results: List[BenchmarkResult], model_config: Optional[Dic
     cer_scores = [r.cer_score for r in results if r.cer_score is not None]
     
     n = len(results)
-    p50_idx = int(n * 0.5)
-    p95_idx = min(int(n * 0.95), n - 1)
-    
+
     return BenchmarkSummary(
         num_runs=n,
         avg_total_time=statistics.mean(total_times),
@@ -361,8 +421,8 @@ def calculate_summary(results: List[BenchmarkResult], model_config: Optional[Dic
         avg_rtf=statistics.mean([r.rtf for r in results]),
         min_total_time=min(total_times),
         max_total_time=max(total_times),
-        p50_total_time=total_times_sorted[p50_idx],
-        p95_total_time=total_times_sorted[p95_idx],
+        p50_total_time=nearest_rank(total_times_sorted, 50),
+        p95_total_time=nearest_rank(total_times_sorted, 95),
         avg_wer=statistics.mean(wer_scores) if wer_scores else None,
         avg_cer=statistics.mean(cer_scores) if cer_scores else None,
         model_config=model_config
