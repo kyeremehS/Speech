@@ -25,6 +25,8 @@ request_completed
 - `llm_ttft = llm_first_token - llm_started`
 - `llm_total = llm_completed - llm_started`
 - `tts_ttfa = tts_first_audio - request_received` (time-to-first-audio)
+- `post_asr_ttfa = tts_first_audio - asr_completed` (time from ASR completion
+  to first audio — the "after ASR" formulation; excludes ASR cost)
 - `pipeline_total = request_completed - request_received`
 - `network_overhead = end_to_end - pipeline_total` (measured at edge)
 

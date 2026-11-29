@@ -29,7 +29,7 @@ import wave
 import struct
 import math
 from dataclasses import dataclass, asdict
-from typing import List, Optional, Dict
+from typing import Any, List, Optional, Dict
 from pathlib import Path
 
 # Try to import optional dependencies
@@ -57,6 +57,7 @@ class BenchmarkResult:
     wer_score: Optional[float] = None
     cer_score: Optional[float] = None
     server_first_audio: Optional[float] = None
+    post_asr_ttfa: Optional[float] = None  # first audio - asr_completed (server-side)
     
     @property
     def rtf(self) -> float:
@@ -110,6 +111,7 @@ class StreamingBenchmarkResult:
     # computed server-side from the persisted event log:
     overlap_sentence_ready: Optional[bool] = None   # sentence 1 handed to TTS before llm_completed
     overlap_audio: Optional[bool] = None            # first audio bytes produced before llm_completed
+    post_asr_ttfa: Optional[float] = None           # first audio - asr_completed (server-side)
 
 
 def generate_test_audio(duration: float = 3.0, sample_rate: int = 16000) -> bytes:
@@ -161,6 +163,19 @@ def calculate_accuracy(transcription: str, expected: str) -> Dict[str, float]:
         "wer": wer(exp_norm, trans_norm),
         "cer": cer(exp_norm, trans_norm)
     }
+
+
+def post_asr_ttfa_from_event_log(event_log: Dict[str, Any]) -> Optional[float]:
+    """Time from ASR completion to first audio bytes (server-side, seconds).
+
+    This is the 'time after ASR' formulation: how long the LLM+TTS half of the
+    pipeline takes to produce the first audible audio once transcription is done.
+    """
+    asr_completed = event_log.get("asr_completed")
+    tts_first = event_log.get("tts_first_audio")
+    if asr_completed is None or tts_first is None:
+        return None
+    return tts_first - asr_completed
 
 
 def nearest_rank(sorted_values: List[float], p: float) -> float:
@@ -216,6 +231,7 @@ def run_single_benchmark(
         wer_score=accuracy["wer"],
         cer_score=accuracy["cer"],
         server_first_audio=result["metrics"].get("first_audio_time"),
+        post_asr_ttfa=post_asr_ttfa_from_event_log(result["metrics"].get("event_log") or {}),
     ), model_config)
 
 
@@ -287,6 +303,7 @@ def run_streaming_once(svc, audio_bytes: bytes, audio_file: str = "test") -> Str
                 overlap_sentence_ready = sentence_ready < llm_completed
             if tts_first is not None and llm_completed is not None:
                 overlap_audio = tts_first < llm_completed
+            post_asr = post_asr_ttfa_from_event_log(event_log)
             response = chunk.get("response", "")
     total_time = time.time() - t0
     return StreamingBenchmarkResult(
@@ -301,6 +318,7 @@ def run_streaming_once(svc, audio_bytes: bytes, audio_file: str = "test") -> Str
         success=success,
         overlap_sentence_ready=overlap_sentence_ready,
         overlap_audio=overlap_audio,
+        post_asr_ttfa=post_asr,
     )
 
 
@@ -338,6 +356,7 @@ def run_streaming_benchmark(
         ttfas = sorted(r.ttfa_client for r in ok)
         totals = sorted(r.total_time for r in ok)
         server_ttfas = sorted(r.server_first_audio for r in ok if r.server_first_audio is not None)
+        post_asr = sorted(r.post_asr_ttfa for r in ok if r.post_asr_ttfa is not None)
         n = len(ok)
         overlaps_ready = sum(1 for r in ok if r.overlap_sentence_ready)
         overlaps_audio = sum(1 for r in ok if r.overlap_audio)
@@ -355,6 +374,10 @@ def run_streaming_benchmark(
             print(f"   Avg chunks:        {avg_chunks:.2f}")
             if server_ttfas:
                 print(f"   Server TTFA avg:   {statistics.mean(server_ttfas):.3f}s")
+            if post_asr:
+                print(f"   ASR->first audio:  avg {statistics.mean(post_asr):.3f}s"
+                      f" | p50 {nearest_rank(post_asr, 50):.3f}s"
+                      f" (server-side, after ASR completion)")
             print(f"   Overlap (sentence 1 in TTS before llm_completed):  "
                   f"{overlaps_ready}/{n}")
             print(f"   Overlap (first audio before llm_completed):        "
@@ -382,6 +405,8 @@ def print_comparison(batch_results, streaming_results) -> None:
     stream_server_ttfa = [
         r.server_first_audio for r in ok_stream if r.server_first_audio is not None
     ]
+    batch_post_asr = [r.post_asr_ttfa for r in batch_results if r.post_asr_ttfa is not None]
+    stream_post_asr = [r.post_asr_ttfa for r in ok_stream if r.post_asr_ttfa is not None]
     print("\n" + "=" * 70)
     print("📉 STREAMING vs BATCH (same deployment, same fixture, p50)")
     print("-" * 70)
@@ -392,6 +417,10 @@ def print_comparison(batch_results, streaming_results) -> None:
         print(f"   Batch server TTFA avg:      {statistics.mean(batch_server_ttfa):.3f}s")
     if stream_server_ttfa:
         print(f"   Stream server TTFA avg:     {statistics.mean(stream_server_ttfa):.3f}s")
+    if batch_post_asr:
+        print(f"   Batch ASR->first audio avg: {statistics.mean(batch_post_asr):.3f}s")
+    if stream_post_asr:
+        print(f"   Stream ASR->first audio avg:{statistics.mean(stream_post_asr):.3f}s")
     if batch_p50 > 0 and stream_ttfa_p50:
         print(f"   TTFA improvement vs batch:  "
               f"{100 * (batch_p50 - stream_ttfa_p50) / batch_p50:.1f}%")

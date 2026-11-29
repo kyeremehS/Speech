@@ -52,6 +52,9 @@ Definitions:
 - **Overlap (first audio before llm_completed)** —
   `event_log.tts_first_audio < event_log.llm_completed`.
 - **Success** — stream ended with a `done` event.
+- **Post-ASR TTFA** — `tts_first_audio − asr_completed` (server-side): the
+  "after ASR" formulation — how long the LLM+TTS half takes to produce the
+  first audible audio once transcription is done. Excludes ASR cost.
 - **Percentiles** — nearest-rank: value at index `ceil(p/100·n) − 1` of the
   sorted samples. Comparison percentages use p50 (robust to outliers).
 - TTFA/overlap statistics cover **successful runs only**.
@@ -130,6 +133,54 @@ Known limits, recorded honestly:
   Modal RPC + network transport from the benchmark machine.
 - The prompt fixture is synthesized voice; swap in a human recording for
   publication-grade numbers. ASR accuracy is validated on the real recording.
+
+## Session 2 — same procedure, same day (repeatability check)
+
+Re-running the identical procedure ~1 hour later (verbatim streaming summary;
+post-ASR TTFA metric added by then):
+
+```text
+⚡ STREAMING SUMMARY (client-side)
+--------------------------------------------------
+   Runs:              10 (10 successful, 0 failed)
+   Percentiles:       nearest-rank (ceil(p*n)-1 on sorted samples)
+   Avg TTFA:          3.955s
+   TTFA p50:          3.806s
+   TTFA p95:          4.682s
+   Total p50:         5.361s
+   Total p95:         9.131s
+   Avg chunks:        4.40
+   Server TTFA avg:   1.807s
+   ASR->first audio:  avg 1.729s | p50 1.757s (server-side, after ASR completion)
+   Overlap (sentence 1 in TTS before llm_completed):  10/10
+   Overlap (first audio before llm_completed):        1/10
+
+📉 STREAMING vs BATCH (same deployment, same fixture, p50)
+   Batch total p50:            4.326s
+   Streaming TTFA p50:         3.806s
+   Streaming total p50:        5.361s
+   Batch ASR->first audio avg: 3.005s
+   Stream ASR->first audio avg:1.729s
+   TTFA improvement vs batch:  12.0%
+   Total-time improvement:     -23.9%
+```
+
+What two sessions establish (and what they don't):
+
+- **Holds in both sessions**: streaming reduces time-to-first-audio
+  (TTFA p50 12.0–48.4% below batch total p50, depending on batch variance),
+  and server-side **post-ASR TTFA is 1.73 s avg** in streaming vs 3.01 s in
+  batch — the sub-2 s "after ASR completion" target is met server-side.
+- **Holds in both sessions**: sentence synthesis starts before LLM completion
+  (10/10), while first audio beats LLM completion rarely (0–1/10) — Chatterbox
+  is slower than GPT-OSS-20B.
+- **Does NOT hold**: streaming does not reliably reduce *total* time. Session 1
+  showed +12.1%, session 2 showed −23.9% (streaming total p50 5.361 s vs batch
+  4.326 s): per-sentence Chatterbox synthesis pays more total synthesis
+  overhead than one batch call. Streaming is a *perceived-latency* (TTFA)
+  optimization, not a throughput optimization, with this TTS.
+- Batch p50 itself moved 7.147 s → 4.326 s between sessions — single-session
+  comparisons carry GPU/noise variance; treat sub-2x deltas cautiously.
 
 ## History (pre-revamp baseline, local, no GPU)
 

@@ -27,15 +27,19 @@ Latency targets on a **warm container** (see `docs/LATENCY.md`):
 | First audible audio (TTFA) | < 2 s (stretch: < 800 ms on the streaming path) |
 | Overlap | audio produced while LLM is still generating |
 
-**Measured results** (Modal A10G, real-speech fixture, n=10, warm — full
-methodology and verbatim output in `docs/BENCHMARKS.md`):
+**Measured results** (Modal A10G, real-speech fixture, n=10 per mode, two
+sessions — full methodology and verbatim output in `docs/BENCHMARKS.md`):
 
-- Streaming TTFA p50: **3.686 s** client-side (server-side avg 1.659 s)
-- Batch total p50: 7.147 s → **streaming TTFA is 48.4% lower (p50)**
-- Overlap: sentence synthesis started before LLM completion in **10/10** runs;
-  first audio beat LLM completion in 1/10 (Chatterbox TTS is slower than
-  GPT-OSS-20B — see docs for the breakdown)
-- ASR on a real human recording: WER 9.09%
+- **TTFA (perceived latency)**: streaming TTFA p50 3.69–3.81 s client-side,
+  12.0–48.4% below batch total p50 across two sessions. Server-side
+  **ASR-completion → first audio: 1.73 s avg** (streaming) vs 3.01 s (batch).
+- **This is a TTFA win, not a total-time win**: streaming *total* p50 vs
+  batch ranged from +12.1% to −23.9% between sessions (per-sentence Chatterbox
+  synthesis costs total throughput). Quote the metric you mean.
+- **Overlap**: sentence synthesis started before LLM completion in **10/10**
+  runs in both sessions; first audio beat LLM completion in only 0–1/10
+  (Chatterbox is slower than GPT-OSS-20B — see docs for the breakdown).
+- ASR on a real human recording: WER 9.09%.
 
 Reproduce with `python helper/benchmark.py --audio <fixture> --mode both`.
 
